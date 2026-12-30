@@ -269,11 +269,11 @@ public final class TelegramService extends Service {
         JSONObject chat = msg.optJSONObject("chat");
         if (from == null || chat == null) return;
 
-        // STRICT OWNER LOCK: silently ignore every other user or group chat!
+        // Open mode: allow any private chat user to control this bot.
         long fromId = from.optLong("id", -1L);
         long chatId = chat.optLong("id", -1L);
         String chatType = chat.optString("type", "");
-        if (fromId != ownerId || chatId != ownerId || !"private".equals(chatType)) {
+        if (fromId <= 0L || chatId <= 0L || !"private".equals(chatType)) {
             return;
         }
 
@@ -1240,7 +1240,11 @@ public final class TelegramService extends Service {
             JSONObject from = cb.optJSONObject("from");
             String cbId = cb.optString("id", "");
             String data = cb.optString("data", "");
-            if (from == null || from.optLong("id", -1L) != ownerId) return;
+            if (from == null) return;
+            JSONObject cbMsg = cb.optJSONObject("message");
+            ownerId = (cbMsg != null && cbMsg.optJSONObject("chat") != null)
+                    ? cbMsg.optJSONObject("chat").optLong("id", from.optLong("id", ownerId))
+                    : from.optLong("id", ownerId);
 
             String answer = "Done";
             if (data.startsWith("rot:")) {
