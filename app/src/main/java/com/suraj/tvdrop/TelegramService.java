@@ -6,8 +6,10 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -119,8 +121,54 @@ public final class TelegramService extends Service {
         return null;
     }
 
+    private volatile File pendingApk;
+    private BroadcastReceiver pkgReceiver;
+
+    private void registerApkCleanupReceiver() {
+        if (pkgReceiver != null) return;
+        pkgReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                File f = pendingApk;
+                pendingApk = null;
+                deleteApkFile(f);
+                clearAllApks();
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_PACKAGE_ADDED);
+        filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+        filter.addDataScheme("package");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(pkgReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(pkgReceiver, filter);
+        }
+    }
+
+    private void clearAllApks() {
+        File dir = ApkProvider.apkDir(this);
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isFile() && f.getName().toLowerCase(Locale.US).endsWith(".apk")) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+    }
+
+    private void deleteApkFile(File f) {
+        if (f != null && f.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+        }
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        clearAllApks();
+        registerApkCleanupReceiver();
         DropStore.ensureInitialized(this);
         if (!OwnerConfig.isConfigured(this)) {
             stopSelf();
@@ -143,6 +191,11 @@ public final class TelegramService extends Service {
     public void onDestroy() {
         running = false;
         connectionState = "Off";
+        if (pkgReceiver != null) {
+            try { unregisterReceiver(pkgReceiver); } catch (Exception ignored) {}
+            pkgReceiver = null;
+        }
+        clearAllApks();
         main.removeCallbacksAndMessages(null);
         releasePlayer();
         HudOverlay.hide();
@@ -1832,16 +1885,21 @@ public final class TelegramService extends Service {
 
     private void launchApkInstaller(String token, long chatId, File apk) {
         try {
+            pendingApk = apk;
+            main.postDelayed(() -> {
+                if (pendingApk == apk) pendingApk = null;
+                deleteApkFile(apk);
+            }, 5 * 60_000L);
             Uri uri = ApkProvider.uriFor(apk);
             Intent install = new Intent(Intent.ACTION_VIEW);
             install.setDataAndType(uri, ApkProvider.MIME_APK);
             install.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(install);
             long mb = Math.max(1L, Math.round(apk.length() / (1024.0 * 1024.0)));
-            reply(token, chatId, "Installer popup opened on TV (~" + mb + " MB). Confirm Install with your remote.");
+            reply(token, chatId, "Installer popup opened on TV (~" + mb + " MB). Confirm Install with your remote.\n(APK auto-deletes right after install, or in 5 min if canceled.)");
         } catch (Exception e) {
-            //noinspection ResultOfMethodCallIgnored
-            apk.delete();
+            pendingApk = null;
+            deleteApkFile(apk);
             reply(token, chatId, "Could not open installer on TV: " + e.getClass().getSimpleName());
         }
     }
