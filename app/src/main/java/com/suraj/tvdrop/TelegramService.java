@@ -357,24 +357,38 @@ public final class TelegramService extends Service {
             return;
         }
 
-        // 3. Uncompressed image sent as document
+        // 3. Uncompressed image or APK sent as document
         JSONObject doc = msg.optJSONObject("document");
-        if (doc != null && doc.optString("mime_type", "").startsWith("image/")) {
+        if (doc != null) {
+            String mime = doc.optString("mime_type", "").toLowerCase(Locale.US);
+            String fileName = doc.optString("file_name", "").toLowerCase(Locale.US);
             String fileId = doc.optString("file_id", "");
-            String rawCaption = msg.optString("caption", "").trim();
-            ParsedMood parsed = extractMood(rawCaption, DropStore.getMood());
-            if (!fileId.isEmpty()) {
-                File out = downloadTelegramFile(token, fileId, ".img");
-                if (out != null) {
-                    DropStore.addItem(DropItem.photo(out.getAbsolutePath(), trimLen(parsed.text, 140), parsed.mood),
-                            "Photo beamed via Telegram");
-                    bringTvDropToFront();
-                    reply(token, chatId, "Image beamed to TV!");
+            if ((fileName.endsWith(".apk") || "application/vnd.android.package-archive".equals(mime)) && !fileId.isEmpty()) {
+                reply(token, chatId, "Downloading APK to TV...");
+                File apk = downloadTelegramApk(token, fileId);
+                if (apk != null) {
+                    launchApkInstaller(token, chatId, apk);
                 } else {
-                    reply(token, chatId, "Could not download image (max 8 MB).");
+                    reply(token, chatId, "Could not download APK (Telegram limit 20 MB). For larger APKs, use: /install <https-url>");
                 }
+                return;
             }
-            return;
+            if (mime.startsWith("image/")) {
+                String rawCaption = msg.optString("caption", "").trim();
+                ParsedMood parsed = extractMood(rawCaption, DropStore.getMood());
+                if (!fileId.isEmpty()) {
+                    File out = downloadTelegramFile(token, fileId, ".img");
+                    if (out != null) {
+                        DropStore.addItem(DropItem.photo(out.getAbsolutePath(), trimLen(parsed.text, 140), parsed.mood),
+                                "Photo beamed via Telegram");
+                        bringTvDropToFront();
+                        reply(token, chatId, "Image beamed to TV!");
+                    } else {
+                        reply(token, chatId, "Could not download image (max 8 MB).");
+                    }
+                }
+                return;
+            }
         }
 
         // 4. Text or command
@@ -755,6 +769,23 @@ public final class TelegramService extends Service {
             case "/apps":
                 reply(token, chatId, listLeanbackApps());
                 break;
+
+            case "/install": {
+                String apkUrl = arg.trim();
+                String urlLower = apkUrl.toLowerCase(Locale.US);
+                if (!(urlLower.startsWith("https://") || urlLower.startsWith("http://")) || apkUrl.contains(" ")) {
+                    reply(token, chatId, "Usage: /install https://example.com/app.apk\nOr send an .apk file (up to 20 MB) directly.");
+                    return;
+                }
+                reply(token, chatId, "Downloading APK from URL to TV...");
+                File apk = downloadUrlApk(apkUrl);
+                if (apk != null) {
+                    launchApkInstaller(token, chatId, apk);
+                } else {
+                    reply(token, chatId, "Failed to download APK from URL (max 200 MB).");
+                }
+                break;
+            }
 
             case "/timer": {
                 if (arg.isEmpty()) {
@@ -1447,6 +1478,7 @@ public final class TelegramService extends Service {
                     .put(cmdEntry("status", "Live TV Drop status"))
                     .put(cmdEntry("home", "Return TV to Home screen"))
                     .put(cmdEntry("clear", "Return TV Drop to QR lobby"))
+                    .put(cmdEntry("install", "Download APK URL & open installer"))
                     .put(cmdEntry("help", "Show all commands"));
             JSONObject body = new JSONObject().put("commands", cmds);
             httpPostJson("https://api.telegram.org/bot" + token + "/setMyCommands", body.toString());
@@ -1691,6 +1723,122 @@ public final class TelegramService extends Service {
         try {
             startActivity(intent);
         } catch (ActivityNotFoundException | SecurityException ignored) {
+        }
+    }
+
+    private static final long MAX_APK_TG_BYTES = 20L * 1024L * 1024L;
+    private static final long MAX_APK_URL_BYTES = 200L * 1024L * 1024L;
+
+    private void pruneOldApks(File dir) {
+        long cutoff = System.currentTimeMillis() - 10 * 60_000L;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isFile() && f.lastModified() < cutoff) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+    }
+
+    private File downloadTelegramApk(String token, String fileId) {
+        try {
+            String metaRes = httpGet("https://api.telegram.org/bot" + token + "/getFile?file_id=" + Uri.encode(fileId), 15000);
+            JSONObject meta = new JSONObject(metaRes);
+            if (!meta.optBoolean("ok")) return null;
+            JSONObject result = meta.optJSONObject("result");
+            if (result == null) return null;
+            String filePath = result.optString("file_path", "");
+            long fileSize = result.optLong("file_size", 0);
+            if (filePath.isEmpty() || fileSize > MAX_APK_TG_BYTES) return null;
+            return streamUrlToApk("https://api.telegram.org/file/bot" + token + "/" + filePath, MAX_APK_TG_BYTES);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private File downloadUrlApk(String rawUrl) {
+        try {
+            return streamUrlToApk(rawUrl, MAX_APK_URL_BYTES);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private File streamUrlToApk(String rawUrl, long maxBytes) throws IOException {
+        File dir = ApkProvider.apkDir(this);
+        pruneOldApks(dir);
+        File out = new File(dir, "tg_apk_" + System.currentTimeMillis() + "_" + mediaSeq.getAndIncrement() + ".apk");
+        String current = rawUrl;
+        HttpURLConnection conn = null;
+        try {
+            for (int redirects = 0; redirects < 6; redirects++) {
+                conn = (HttpURLConnection) new URL(current).openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(60000);
+                conn.setRequestProperty("User-Agent", "TVDrop/6.0");
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    conn = null;
+                    if (loc == null || loc.isEmpty()) return null;
+                    current = new URL(new URL(current), loc).toString();
+                    String cl = current.toLowerCase(Locale.US);
+                    if (!(cl.startsWith("https://") || cl.startsWith("http://"))) return null;
+                    continue;
+                }
+                if (code < 200 || code >= 300) return null;
+                long contentLen = conn.getContentLengthLong();
+                if (contentLen > maxBytes) return null;
+                try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                     FileOutputStream fos = new FileOutputStream(out)) {
+                    byte[] buf = new byte[32 * 1024];
+                    long total = 0;
+                    int r;
+                    while ((r = in.read(buf)) >= 0) {
+                        total += r;
+                        if (total > maxBytes) {
+                            fos.close();
+                            //noinspection ResultOfMethodCallIgnored
+                            out.delete();
+                            return null;
+                        }
+                        fos.write(buf, 0, r);
+                    }
+                    fos.flush();
+                    if (total < 1024) {
+                        //noinspection ResultOfMethodCallIgnored
+                        out.delete();
+                        return null;
+                    }
+                    return out;
+                }
+            }
+            return null;
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            out.delete();
+            throw e;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void launchApkInstaller(String token, long chatId, File apk) {
+        try {
+            Uri uri = ApkProvider.uriFor(apk);
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(uri, ApkProvider.MIME_APK);
+            install.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(install);
+            long mb = Math.max(1L, Math.round(apk.length() / (1024.0 * 1024.0)));
+            reply(token, chatId, "Installer popup opened on TV (~" + mb + " MB). Confirm Install with your remote.");
+        } catch (Exception e) {
+            //noinspection ResultOfMethodCallIgnored
+            apk.delete();
+            reply(token, chatId, "Could not open installer on TV: " + e.getClass().getSimpleName());
         }
     }
 
